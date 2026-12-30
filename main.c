@@ -11,9 +11,8 @@
 #include "sys/os.h"
 #include "devmgr/devmgr.h"
 #include "console/console.h"
+#include "con/keys.h"
 #include "usb/usb.h"
-
-#include "keyboard.h"
 
 #define BOOT_KEYBOARD DEVMGR_CLASS(USB_CLASS_HID, 1, 1)
 #define SET_REPORT 0x09
@@ -21,6 +20,17 @@
 #define SET_PROTOCOL 0x0B
 #define TO_KEYBOARD (USB_CLASS | USB_TO_INTERFACE)
 #define REPORT_LIGHTS 0x200
+#define LIGHT_NUM 1
+#define LIGHT_CAPS 2
+
+// What a keyboard sends whenever something changes: all that's pressed now
+#define KEYS 6
+struct report {
+	u8 modifiers; // (a bit for each, from KEY_LEFT_CTRL)
+	u8 pad;
+	u8 keys[KEYS]; // (0: nothing)
+};
+#define KEY_ERROR 3 // (up to this: too many are pressed for it to know which)
 
 // (tags)
 #define TAG_KEYS 1
@@ -52,9 +62,9 @@ struct keyboard {
 	u32 console; // the console's id for it (0: it doesn't want its keys yet)
 	u8 endpoint;
 	struct report last;
-	u8 locks;
+	u8 locks; // LIGHT_*
 	bool lights_wrong, lights_busy;
-	u8 held; // (0: nothing)
+	u8 held; // the last that was pressed (0: it's been let go)
 	u64 again; // when to press that again
 };
 
@@ -93,20 +103,25 @@ static void got_ident(const console_ident *ident){
 	}
 }
 
-static void send_key(const struct keyboard *k, u8 key){
-	const u8 modifiers = k->last.modifiers;
+static u32 keymasks(const struct keyboard *k){
+	u32 masks = ((k->locks & LIGHT_NUM) ? CONSOLE_KP_NUM_LOCK : 0) | ((k->locks & LIGHT_CAPS) ? CONSOLE_KP_CAPS_LOCK : 0);
+	for(int i = 0; i < 8; i++){
+		masks |= (k->last.modifiers & (1 << i)) ? con_key_mask(KEY_LEFT_CTRL + i) : 0;
+	}
+	return masks;
+}
+
+static void send_key(const struct keyboard *k, u8 key, u8 state){
+	const u32 masks = keymasks(k);
 	const console_keypress ck = {
 		.header = { CONSOLE_KEYPRESS, sizeof(ck) - sizeof(console_packet) },
 		.id = k->console,
-		.keymasks = ((modifiers & MODIFIER_SHIFT) ? CONSOLE_KP_SHIFT : 0)
-			| ((modifiers & MODIFIER_CTRL) ? CONSOLE_KP_CTRL : 0)
-			| ((modifiers & MODIFIER_ALT) ? CONSOLE_KP_ALT : 0)
-			| ((modifiers & MODIFIER_SUPER) ? CONSOLE_KP_SUPER : 0)
-			| ((k->locks & LIGHT_NUM) ? CONSOLE_KP_NUM_LOCK : 0)
-			| ((k->locks & LIGHT_CAPS) ? CONSOLE_KP_CAPS_LOCK : 0),
-		.value = key_value(key, modifiers & MODIFIER_SHIFT, k->locks),
+		.keymasks = masks,
+		.value = (state != CONSOLE_KEY_RELEASED) ? con_key_value(key, masks) : 0,
+		.key = key,
+		.state = state,
 	};
-	if(k->console != 0 && ck.value != 0 && !ipc_reply(engine, (void *)&ck, sizeof(ck), NULL, 0)){
+	if(k->console != 0 && !ipc_reply(engine, (void *)&ck, sizeof(ck), NULL, 0)){
 		printf("USB-KEYBOARD: couldn't talk to the console\n");
 	}
 }
@@ -129,9 +144,10 @@ static void pressed(struct keyboard *k, u8 key){
 	if(key == KEY_CAPS_LOCK || key == KEY_NUM_LOCK){
 		k->locks ^= (key == KEY_CAPS_LOCK) ? LIGHT_CAPS : LIGHT_NUM;
 		set_lights(k);
+		send_key(k, key, CONSOLE_KEY_PRESSED);
 		return;
 	}
-	send_key(k, key);
+	send_key(k, key, CONSOLE_KEY_PRESSED);
 	k->held = key;
 	k->again = now() + REPEAT_FIRST;
 }
@@ -145,6 +161,17 @@ static void got_report(struct keyboard *k, const struct report *r){
 	if(k->held != 0 && !has_key(r, k->held)){
 		k->held = 0;
 	}
+	for(int i = 0; i < 8; i++){
+		const u8 bit = 1 << i;
+		if((r->modifiers ^ before.modifiers) & bit){
+			send_key(k, KEY_LEFT_CTRL + i, (r->modifiers & bit) ? CONSOLE_KEY_PRESSED : CONSOLE_KEY_RELEASED);
+		}
+	}
+	for(int i = 0; i < KEYS; i++){
+		if(before.keys[i] > KEY_ERROR && !has_key(r, before.keys[i])){
+			send_key(k, before.keys[i], CONSOLE_KEY_RELEASED);
+		}
+	}
 	for(int i = 0; i < KEYS; i++){
 		if(r->keys[i] > KEY_ERROR && !has_key(&before, r->keys[i])){
 			pressed(k, r->keys[i]);
@@ -157,7 +184,7 @@ static bool repeat(void){
 	bool any = false;
 	for(struct keyboard *k = keyboards; k != NULL; k = k->next){
 		if(k->held != 0 && now() >= k->again){
-			send_key(k, k->held);
+			send_key(k, k->held, CONSOLE_KEY_AGAIN);
 			k->again = now() + REPEAT_NEXT;
 		}
 		any = any || k->held != 0;
@@ -208,7 +235,7 @@ static void listen(struct keyboard *k){
 
 static void not_there(struct keyboard *k){
 	usb_close(&k->usb);
-	k->last = (struct report){ 0 };
+	got_report(k, &(struct report){ 0 }); // (so nothing's held for ever)
 	k->held = 0;
 	k->lights_busy = false;
 }
