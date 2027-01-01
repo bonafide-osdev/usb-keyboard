@@ -1,6 +1,6 @@
 //              ---- main.c ----
 // this source code (making up part of the USB keyboard driver)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 // USB keyboards. It asks them to do what every one can, so that the BIOS can use them
@@ -280,6 +280,10 @@ static void got_answer(struct keyboard *k, const union packet *p, size_t size){
 	}
 	if(answer->tag == TAG_LIGHTS){
 		k->lights_busy = false;
+		if(answer->status == usb_busy){ // (the device's other driver was asking it something)
+			thread_sleep(10);
+			k->lights_wrong = true;
+		}
 		if(k->lights_wrong){
 			set_lights(k);
 		}
